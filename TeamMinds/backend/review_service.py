@@ -1,22 +1,15 @@
 from fastapi import APIRouter, HTTPException, Depends
 from models import CodeRequest, ReviewResponse, Analysis
-import google.generativeai as genai
 import os
 import json
 from database import get_db
 from sqlalchemy.orm import Session
+from gemini_utils import call_gemini
 
 review_router = APIRouter()
 
 @review_router.post("")
 async def review_code(request: CodeRequest, db: Session = Depends(get_db)):
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY not set")
-
-    genai.configure(api_key=api_key)
-    model = genai.GenerativeModel("gemini-2.0-flash")
-    
     prompt = f"""
     Analyze this {request.language} code. 
     Provide a detailed JSON response with these keys:
@@ -40,13 +33,7 @@ async def review_code(request: CodeRequest, db: Session = Depends(get_db)):
     """
 
     try:
-        response = model.generate_content(
-            prompt,
-            generation_config=genai.types.GenerationConfig(
-                response_mime_type="application/json",
-            ),
-        )
-        data = json.loads(response.text)
+        data = await call_gemini(prompt, service_type="Review")
         
         # Save to DB
         analysis = Analysis(

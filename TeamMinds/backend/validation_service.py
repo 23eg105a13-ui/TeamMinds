@@ -1,23 +1,13 @@
 from fastapi import APIRouter, HTTPException
 from models import CodeRequest, ValidationResponse, ValidationTestResult
-import google.generativeai as genai
 import os
 import json
-import subprocess
-import tempfile
-import shutil
+from gemini_utils import call_gemini
 
 validation_router = APIRouter()
 
 @validation_router.post("")
 async def validate_code(request: CodeRequest):
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY not set")
-    
-    genai.configure(api_key=api_key)
-    model = genai.GenerativeModel("gemini-2.0-flash")
-    
     # Prompt to generate tests
     prompt = f"""
     Generate 3 unit tests for the following {request.language} code.
@@ -34,14 +24,7 @@ async def validate_code(request: CodeRequest):
     """
     
     try:
-        response = model.generate_content(
-            prompt,
-            generation_config=genai.types.GenerationConfig(
-                response_mime_type="application/json",
-            ),
-        )
-        
-        test_data = json.loads(response.text)
+        test_data = await call_gemini(prompt, service_type="Validation")
         tests = test_data.get("tests", [])
         
         results = []

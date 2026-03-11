@@ -1,18 +1,13 @@
 from fastapi import APIRouter, HTTPException
 from models import CodeRequest
-import google.generativeai as genai
+import os
+import json
+from gemini_utils import call_gemini
 
 test_router = APIRouter()
 
 @test_router.post("")
 async def generate_tests(request: CodeRequest):
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY not set")
-    
-    genai.configure(api_key=api_key)
-    model = genai.GenerativeModel("gemini-2.0-flash")
-    
     prompt = f"""
     Generate 5 comprehensive unit tests for the following {request.language} code.
     Format the output as a JSON object with a 'tests' key.
@@ -28,12 +23,6 @@ async def generate_tests(request: CodeRequest):
     """
     
     try:
-        response = model.generate_content(
-            prompt,
-            generation_config=genai.types.GenerationConfig(
-                response_mime_type="application/json",
-            ),
-        )
-        return json.loads(response.text)
+        return await call_gemini(prompt, service_type="Test")
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
