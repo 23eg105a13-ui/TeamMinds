@@ -50,6 +50,16 @@ app.add_middleware(
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+@app.api_route("/", methods=["GET", "HEAD"])
+async def root():
+    return {
+        "status": "ok",
+        "service": "CodeWorks 3.0 API",
+        "health": "/api/health",
+        "docs": "/docs",
+    }
+
+
 @app.get("/api/health")
 async def health_check():
     key = os.getenv("GROQ_API_KEY", "").strip()
