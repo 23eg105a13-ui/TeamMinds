@@ -13,9 +13,9 @@ execution_router = APIRouter()
 
 MAX_CODE_CHARS = 50_000
 MAX_OUTPUT_CHARS = 32_768
-MAX_MEMORY_BYTES = 256 * 1024 * 1024  # 256 MB per sandboxed execution
-COMPILE_TIMEOUT_SECONDS = 10
-RUN_TIMEOUT_SECONDS = 5
+MAX_MEMORY_BYTES = 256 * 1024 * 1024  # 256 MB per sandboxed execution (Windows Job / POSIX data limit)
+COMPILE_TIMEOUT_SECONDS = 25
+RUN_TIMEOUT_SECONDS = 8
 
 # Defense-in-depth AST check for Python (never relied on as the sole security boundary;
 # OS process isolation, stripped env, temp cwd, and resource limits enforce containment).
@@ -73,14 +73,14 @@ def _truncate_output(text: str) -> str:
     return text[:MAX_OUTPUT_CHARS] + "\n...[Output truncated]"
 
 
-def _posix_preexec_limits():
-    """Apply memory, CPU, file size, and process limits on POSIX systems."""
+def _posix_runtime_limits(timeout: int):
+    """Apply safe CPU, data, and file-size limits on POSIX runtime processes (not compilers)."""
     import resource
 
-    resource.setrlimit(resource.RLIMIT_AS, (MAX_MEMORY_BYTES, MAX_MEMORY_BYTES))
-    resource.setrlimit(resource.RLIMIT_CPU, (RUN_TIMEOUT_SECONDS, RUN_TIMEOUT_SECONDS))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))  # 1 MB max file write
-    resource.setrlimit(resource.RLIMIT_NPROC, (32, 32))
+    cpu_limit = max(int(timeout) + 2, 10)
+    resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_limit))
+    resource.setrlimit(resource.RLIMIT_DATA, (MAX_MEMORY_BYTES, MAX_MEMORY_BYTES))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (8 * 1024 * 1024, 8 * 1024 * 1024))  # 8 MB max file write
 
 
 def _run_subprocess_isolated(
@@ -88,6 +88,7 @@ def _run_subprocess_isolated(
     cwd: str,
     env: Dict[str, str],
     timeout: int,
+    is_compile: bool = False,
 ) -> subprocess.CompletedProcess:
     """
     Execute a subprocess inside an isolated working directory with stripped env,
@@ -101,7 +102,8 @@ def _run_subprocess_isolated(
         "text": True,
     }
     if os.name == "posix":
-        popen_kwargs["preexec_fn"] = _posix_preexec_limits
+        if not is_compile:
+            popen_kwargs["preexec_fn"] = lambda: _posix_runtime_limits(timeout)
         popen_kwargs["start_new_session"] = True
     elif os.name == "nt":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -116,7 +118,14 @@ def _run_subprocess_isolated(
         stdout, stderr = proc.communicate(timeout=timeout)
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        if os.name == "posix":
+            import signal
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                proc.kill()
+        else:
+            proc.kill()
         proc.communicate()
         raise
     finally:
@@ -256,6 +265,8 @@ def execute_isolated_code(code: str, language: str, timeout: int = RUN_TIMEOUT_S
         with tempfile.TemporaryDirectory(prefix="codeworks_exec_") as temp_dir:
             safe_env["TEMP"] = temp_dir
             safe_env["TMP"] = temp_dir
+            safe_env["TMPDIR"] = temp_dir
+            safe_env["HOME"] = temp_dir
 
             filename = conf.get("filename", f"main{conf['suffix']}")
             source_path = os.path.join(temp_dir, filename)
@@ -268,26 +279,26 @@ def execute_isolated_code(code: str, language: str, timeout: int = RUN_TIMEOUT_S
                 result = _run_subprocess_isolated(["node", source_path], temp_dir, safe_env, timeout)
             elif lang == "cpp":
                 exe_path = os.path.join(temp_dir, "main.exe" if os.name == "nt" else "main")
-                compile_res = _run_subprocess_isolated(["g++", source_path, "-o", exe_path], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS)
+                compile_res = _run_subprocess_isolated(["g++", source_path, "-o", exe_path], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS, is_compile=True)
                 if compile_res.returncode != 0:
                     return ExecResponse(output="", error=_truncate_output(f"Compilation Error:\n{compile_res.stderr}"), status="error")
                 result = _run_subprocess_isolated([exe_path], temp_dir, safe_env, timeout)
             elif lang == "java":
-                compile_res = _run_subprocess_isolated(["javac", source_path], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS)
+                compile_res = _run_subprocess_isolated(["javac", source_path], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS, is_compile=True)
                 if compile_res.returncode != 0:
                     return ExecResponse(output="", error=_truncate_output(f"Compilation Error:\n{compile_res.stderr}"), status="error")
                 result = _run_subprocess_isolated(["java", "-cp", temp_dir, "Main"], temp_dir, safe_env, timeout)
             elif lang == "go":
-                result = _run_subprocess_isolated(["go", "run", source_path], temp_dir, safe_env, max(timeout, 8))
+                result = _run_subprocess_isolated(["go", "run", source_path], temp_dir, safe_env, max(timeout, 15), is_compile=True)
             elif lang == "rust":
                 exe_path = os.path.join(temp_dir, "main.exe" if os.name == "nt" else "main")
-                compile_res = _run_subprocess_isolated(["rustc", source_path, "-o", exe_path], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS)
+                compile_res = _run_subprocess_isolated(["rustc", source_path, "-o", exe_path], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS, is_compile=True)
                 if compile_res.returncode != 0:
                     return ExecResponse(output="", error=_truncate_output(f"Compilation Error:\n{compile_res.stderr}"), status="error")
                 result = _run_subprocess_isolated([exe_path], temp_dir, safe_env, timeout)
             elif lang == "csharp":
                 exe_path = os.path.join(temp_dir, "Main.exe")
-                compile_res = _run_subprocess_isolated(["csc", source_path, f"/out:{exe_path}"], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS)
+                compile_res = _run_subprocess_isolated(["csc", source_path, f"/out:{exe_path}"], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS, is_compile=True)
                 if compile_res.returncode != 0:
                     return ExecResponse(output="", error=_truncate_output(f"Compilation Error:\n{compile_res.stderr}"), status="error")
                 result = _run_subprocess_isolated([exe_path], temp_dir, safe_env, timeout)
