@@ -1,7 +1,7 @@
 fastapi
 uvicorn
-google-generativeai
-sqlalchemy
+groq
+sqlalchemy<2.1
 pydantic
 httpx
 python-dotenv

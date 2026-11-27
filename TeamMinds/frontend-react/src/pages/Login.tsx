@@ -18,7 +18,8 @@ const Login = () => {
         setLoading(true);
         try {
             await login(email, password);
-            navigate("/", { replace: true });
+            const from = (location.state as any)?.from?.pathname || "/dashboard";
+            navigate(from, { replace: true });
         } catch (err) {
             console.error("Login failed", err);
         } finally {

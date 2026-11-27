@@ -1,10 +1,9 @@
 from fastapi import APIRouter, HTTPException
+from groq_utils import AIServiceError, call_groq
 from models import CodeRequest
-import os
-import json
-from gemini_utils import call_gemini
 
 test_router = APIRouter()
+
 
 @test_router.post("")
 async def generate_tests(request: CodeRequest):
@@ -17,12 +16,14 @@ async def generate_tests(request: CodeRequest):
     - platform_suggestion: A specific similar problem from LeetCode, CodeChef, CodingBat, or HackerRank (Name + Link)
     - input: Sample input
     - expected: Expected output
-    
+
     Code:
     {request.code}
     """
-    
+
     try:
-        return await call_gemini(prompt, service_type="Test")
+        return await call_groq(prompt, service_type="Test")
+    except AIServiceError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.message)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

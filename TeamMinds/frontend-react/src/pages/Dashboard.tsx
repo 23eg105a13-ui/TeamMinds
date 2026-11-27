@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
     Bug, Play, Sparkles, RefreshCw, Layout, History,
@@ -11,8 +11,7 @@ import CodeEditor from '../components/CodeEditor';
 import Terminal, { LogEntry } from '../components/Terminal';
 import { ReviewResponse, Severity } from '../types/index';
 
-// Use relative path for single-origin deployment, or environment variable for flexibility
-const API_BASE = (import.meta as any).env?.VITE_API_URL || "/api";
+import { API_BASE } from '../config';
 
 const LANGUAGE_TEMPLATES: Record<string, string> = {
     python: "def main():\n    print('Hello, CodeWorks!')\n\nif __name__ == '__main__':\n    main()",
@@ -34,6 +33,7 @@ const Dashboard = () => {
     const [logs, setLogs] = useState<LogEntry[]>([]);
     const [results, setResults] = useState<ReviewResponse | null>(null);
     const [translating, setTranslating] = useState(false);
+    const lastLoggedLang = useRef<string | null>(null);
 
     const addLog = (text: string, type: LogEntry['type'] = 'info') => {
         setLogs(prev => [...prev, { text, type }]);
@@ -47,7 +47,10 @@ const Dashboard = () => {
 
         if (isPlaceholder || !code.trim()) {
             setCode(LANGUAGE_TEMPLATES[language] || "");
-            addLog(`Switched to ${language} template.`, 'info');
+            if (lastLoggedLang.current !== language) {
+                lastLoggedLang.current = language;
+                addLog(`Switched to ${language} template.`, 'info');
+            }
         } else if (!loading && !translating) {
             handleTranslate();
         }
@@ -80,7 +83,17 @@ const Dashboard = () => {
         try {
             const res = await axios.post(`${API_BASE}/review`, { code, language });
             setResults(res.data);
-            addLog("AI Review completed. Found issues mapped to severity.", 'success');
+            const totalIssues =
+                (res.data.critical_issues?.length || 0) +
+                (res.data.high_issues?.length || 0) +
+                (res.data.medium_issues?.length || 0) +
+                (res.data.low_issues?.length || 0);
+            addLog(
+                totalIssues > 0
+                    ? `AI Review completed. Found ${totalIssues} issue(s) mapped to severity.`
+                    : "AI Review completed. No issues detected.",
+                'success'
+            );
         } catch (err: any) {
             addLog(`Error: ${err?.response?.data?.detail || err.message}`, 'error');
         } finally {
@@ -127,17 +140,17 @@ const Dashboard = () => {
                         {translating && <RefreshCw className="w-4 h-4 animate-spin text-indigo-500" />}
                     </div>
                 </div>
-                <div className="flex items-center space-x-3">
-                    <Button variant="secondary" onClick={handleRun} className="flex items-center gap-2">
+                <div className="flex items-center space-x-3 shrink-0">
+                    <Button variant="secondary" onClick={handleRun} className="flex items-center gap-2 whitespace-nowrap">
                         <Play className="w-4 h-4" /> Run
                     </Button>
-                    <Button onClick={handleReview} disabled={loading || translating} className="flex items-center gap-2 shadow-lg shadow-indigo-500/20">
+                    <Button onClick={handleReview} disabled={loading || translating} className="flex items-center gap-2 whitespace-nowrap shadow-lg shadow-indigo-500/20">
                         {loading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
                         Analyze Code
                     </Button>
                     <Button
                         variant="secondary"
-                        className="bg-emerald-50 text-emerald-600 border-emerald-100 hover:bg-emerald-100"
+                        className="bg-emerald-50 text-emerald-600 border-emerald-100 hover:bg-emerald-100 whitespace-nowrap"
                         onClick={() => window.location.href = `/comparison?code=${encodeURIComponent(code)}&lang=${language}`}
                     >
                         Optimize with AI
@@ -245,6 +258,12 @@ const Dashboard = () => {
                                 {results.high_issues.map((i: string, k: number) => <IssueCard key={k} issue={i} severity="high" />)}
                                 {results.medium_issues.map((i: string, k: number) => <IssueCard key={k} issue={i} severity="medium" />)}
                                 {results.low_issues.map((i: string, k: number) => <IssueCard key={k} issue={i} severity="low" />)}
+                                {results.critical_issues.length + results.high_issues.length + results.medium_issues.length + results.low_issues.length === 0 && (
+                                    <div className="p-4 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-700 text-xs font-semibold flex items-center gap-2">
+                                        <CheckCircle2 className="w-4 h-4 shrink-0" />
+                                        No issues detected — code looks clean.
+                                    </div>
+                                )}
                             </div>
                         </div>
                     )}

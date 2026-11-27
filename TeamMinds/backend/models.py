@@ -39,6 +39,18 @@ class CodeRequest(BaseModel):
     code: str
     language: str = "python"
     focus_areas: Optional[List[str]] = None
+    rewritten_code: Optional[str] = None
+
+
+class TranslateRequest(BaseModel):
+    code: str
+    from_lang: str = "auto"
+    to_lang: str
+
+
+class TranslateResponse(BaseModel):
+    translated_code: str
+    explanation: str = ""
 
 class ReviewResponse(BaseModel):
     critical_issues: List[str]

@@ -1,8 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
 import {
     Sparkles, CheckCircle, XCircle, Play, ArrowLeftRight,
-    ShieldCheck, Zap, RefreshCw, ChevronRight
+    ShieldCheck, Zap, RefreshCw, ChevronRight, ExternalLink
 } from 'lucide-react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import axios from 'axios';
@@ -10,7 +10,7 @@ import { Button, GlassCard } from '../components/ui/Core';
 import CodeEditor from '../components/CodeEditor';
 import { ValidationResult, Severity } from '../types/index';
 
-const API_BASE = (import.meta as any).env?.VITE_API_URL || "/api";
+import { API_BASE } from '../config';
 
 const ComparisonPage = () => {
     const [searchParams] = useSearchParams();
@@ -25,9 +25,14 @@ const ComparisonPage = () => {
     const [validating, setValidating] = useState(false);
     const [loading, setLoading] = useState(false);
     const [validationResults, setValidationResults] = useState<ValidationResult[]>([]);
+    const [validationError, setValidationError] = useState<string | null>(null);
+    const [issueCount, setIssueCount] = useState<number | null>(null);
     const [metrics, setMetrics] = useState({ security: "0%", performance: "0%", reliability: "0%", challenges: [] as any[] });
+    const hasInitialized = useRef(false);
 
     useEffect(() => {
+        if (hasInitialized.current) return;
+        hasInitialized.current = true;
         if (initialCode && initialCode !== "// No code provided") {
             handleInitialOptimization();
         }
@@ -36,21 +41,38 @@ const ComparisonPage = () => {
     const handleInitialOptimization = async () => {
         setLoading(true);
         try {
-            // First, get a rewrite
-            const rewriteRes = await axios.post(`${API_BASE}/rewrite`, { code: originalCode, language });
-            setRewrittenCode(rewriteRes.data.rewritten_code);
+            const [rewriteResult, reviewResult] = await Promise.allSettled([
+                axios.post(`${API_BASE}/rewrite`, { code: originalCode, language }),
+                axios.post(`${API_BASE}/review`, { code: originalCode, language }),
+            ]);
 
-            // Also get metadata (challenges/metrics) from review
-            const reviewRes = await axios.post(`${API_BASE}/review`, { code: originalCode, language });
-            setMetrics({
-                security: `+${(reviewRes.data.security_score * 100).toFixed(0)}%`,
-                performance: `+${(reviewRes.data.performance_score * 100).toFixed(0)}%`,
-                reliability: `${(reviewRes.data.quality_score * 100).toFixed(1)}%`,
-                challenges: reviewRes.data.suggested_challenges || []
-            });
-        } catch (err) {
+            if (rewriteResult.status === 'fulfilled') {
+                setRewrittenCode(rewriteResult.value.data.rewritten_code);
+            } else {
+                const err: any = rewriteResult.reason;
+                const detail = err?.response?.data?.detail || "Failed to optimize code. Please try again.";
+                setRewrittenCode(`// ${detail}`);
+            }
+
+            if (reviewResult.status === 'fulfilled') {
+                const revData = reviewResult.value.data;
+                const totalIssues =
+                    (revData.critical_issues?.length || 0) +
+                    (revData.high_issues?.length || 0) +
+                    (revData.medium_issues?.length || 0) +
+                    (revData.low_issues?.length || 0);
+                setIssueCount(totalIssues);
+                setMetrics({
+                    security: `+${(revData.security_score * 100).toFixed(0)}%`,
+                    performance: `+${(revData.performance_score * 100).toFixed(0)}%`,
+                    reliability: `${(revData.quality_score * 100).toFixed(1)}%`,
+                    challenges: Array.isArray(revData.suggested_challenges) ? revData.suggested_challenges : []
+                });
+            }
+        } catch (err: any) {
             console.error("Initialization failed", err);
-            setRewrittenCode("// Failed to optimize code. Please try again.");
+            const detail = err?.response?.data?.detail || "Failed to optimize code. Please try again.";
+            setRewrittenCode(`// ${detail}`);
         } finally {
             setLoading(false);
         }
@@ -58,10 +80,12 @@ const ComparisonPage = () => {
 
     const handleValidate = async () => {
         setValidating(true);
+        setValidationError(null);
         try {
             const res = await axios.post(`${API_BASE}/validation`, {
                 code: originalCode,
-                language
+                language,
+                rewritten_code: rewrittenCode
             });
             setValidationResults(res.data.results);
             setMetrics(prev => ({
@@ -70,8 +94,9 @@ const ComparisonPage = () => {
                 performance: res.data.performance_boost,
                 reliability: res.data.reliability_score
             }));
-        } catch (err) {
+        } catch (err: any) {
             console.error("Validation failed", err);
+            setValidationError(err?.response?.data?.detail || "Validation failed. Please check the backend service.");
         } finally {
             setValidating(false);
         }
@@ -98,7 +123,9 @@ const ComparisonPage = () => {
                     <div className="space-y-4">
                         <div className="flex justify-between items-center px-1">
                             <span className="text-xs font-bold uppercase tracking-widest text-slate-400">Original Submission</span>
-                            <span className="text-xs font-semibold text-rose-500 bg-rose-50 px-2 py-0.5 rounded">3 Issues Detected</span>
+                            <span className={`text-xs font-semibold px-2 py-0.5 rounded ${issueCount === 0 ? 'text-emerald-600 bg-emerald-50' : 'text-rose-500 bg-rose-50'}`}>
+                                {issueCount === null ? "Scanning..." : issueCount === 0 ? "0 Issues Detected" : `${issueCount} ${issueCount === 1 ? "Issue" : "Issues"} Detected`}
+                            </span>
                         </div>
                         <div className="h-[400px]">
                             <CodeEditor code={originalCode} setCode={(c) => setOriginalCode(c || "")} readOnly />
@@ -119,6 +146,51 @@ const ComparisonPage = () => {
                     </div>
                 </div>
 
+                {/* Suggested Similar Practice Problems (visible directly below optimized code) */}
+                <GlassCard className="bg-white border-slate-200 mb-10">
+                    <div className="flex items-center justify-between mb-5">
+                        <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 flex items-center gap-2">
+                            <Sparkles className="w-4 h-4 text-indigo-500" />
+                            Suggested Similar Challenges (LeetCode / HackerRank / CodeChef)
+                        </h4>
+                        {loading && (
+                            <span className="text-xs font-semibold text-indigo-500 flex items-center gap-1.5">
+                                <RefreshCw className="w-3.5 h-3.5 animate-spin" /> Finding similar questions...
+                            </span>
+                        )}
+                    </div>
+
+                    {metrics.challenges.length > 0 ? (
+                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                            {metrics.challenges.map((ch: any, idx: number) => (
+                                <a
+                                    key={idx}
+                                    href={ch.link}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="p-4 bg-slate-50 border border-slate-200 rounded-xl hover:border-indigo-500 transition-all flex justify-between items-center group shadow-sm"
+                                >
+                                    <div className="min-w-0 mr-3">
+                                        <div className="text-sm font-bold text-slate-700 group-hover:text-indigo-600 truncate">
+                                            {ch.name}
+                                        </div>
+                                        {ch.platform && (
+                                            <span className="inline-block mt-1 text-[10px] font-bold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100 uppercase tracking-wider">
+                                                {ch.platform}
+                                            </span>
+                                        )}
+                                    </div>
+                                    <ExternalLink className="w-4 h-4 text-slate-400 group-hover:text-indigo-500 shrink-0" />
+                                </a>
+                            ))}
+                        </div>
+                    ) : (
+                        <p className="text-xs font-medium text-slate-400">
+                            {loading ? "Extracting matching practice problems for your code..." : "No similar coding challenges matched this snippet."}
+                        </p>
+                    )}
+                </GlassCard>
+
                 {/* Validation Dashboard */}
                 <GlassCard className="bg-white border-slate-200">
                     <div className="flex justify-between items-center mb-8">
@@ -136,6 +208,12 @@ const ComparisonPage = () => {
                             Run Formal Validation
                         </Button>
                     </div>
+
+                    {validationError && (
+                        <div className="mb-4 p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-600 text-xs font-semibold">
+                            {validationError}
+                        </div>
+                    )}
 
                     <div className="overflow-hidden border border-slate-100 rounded-xl">
                         <table className="w-full text-left border-collapse">
@@ -158,7 +236,7 @@ const ComparisonPage = () => {
                                             <StatusBadge status={res.rewritten_status} />
                                         </td>
                                         <td className="px-6 py-4 text-xs font-medium text-slate-400">
-                                            {res.original_status === 'FAIL' ? "Type check failed on runtime." : "Environment consistent."}
+                                            {res.error_message || (res.original_status === 'FAIL' ? "Execution failed." : "Verified in isolated sandbox.")}
                                         </td>
                                     </tr>
                                 ))}
@@ -168,33 +246,10 @@ const ComparisonPage = () => {
 
                     {/* Improvement Metrics */}
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mt-10">
-                        <MetricBox label="Security Boost" val={metrics.security} icon={ShieldCheck} color="indigo" />
+                        <MetricBox label="Security Boost" val={metrics.security} icon={ShieldCheck} color="primary" />
                         <MetricBox label="Performance" val={metrics.performance} icon={Zap} color="highlight" />
                         <MetricBox label="Reliability" val={metrics.reliability} icon={CheckCircle} color="success" />
                     </div>
-
-                    {/* Challenges Section as requested by user */}
-                    {metrics.challenges.length > 0 && (
-                        <div className="mt-10 pt-10 border-t border-slate-100">
-                            <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-6 flex items-center gap-2">
-                                <Sparkles className="w-4 h-4 text-indigo-500" /> Suggested Similar Challenges (LeetCode / CodeChef)
-                            </h4>
-                            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                                {metrics.challenges.map((ch: any, idx: number) => (
-                                    <a
-                                        key={idx}
-                                        href={ch.link}
-                                        target="_blank"
-                                        rel="noreferrer"
-                                        className="p-4 bg-slate-50 border border-slate-200 rounded-xl hover:border-indigo-500 transition-all flex justify-between items-center group shadow-sm"
-                                    >
-                                        <span className="text-sm font-bold text-slate-700 group-hover:text-indigo-600 truncate mr-2">{ch.name}</span>
-                                        <Play className="w-3 h-3 text-slate-300 group-hover:text-indigo-500 shrink-0" />
-                                    </a>
-                                ))}
-                            </div>
-                        </div>
-                    )}
                 </GlassCard>
             </div>
         </div>

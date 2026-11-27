@@ -1,180 +1,315 @@
+import ast
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Dict, List, Optional
+
 from fastapi import APIRouter
 from models import ExecRequest, ExecResponse
-import subprocess
-import tempfile
-import os
-import sys
-import shutil
 
 execution_router = APIRouter()
 
-@execution_router.post("", response_model=ExecResponse)
-async def execute_code(request: ExecRequest):
-    lang = request.language.lower()
-    
-    # Configuration for supported languages
+MAX_CODE_CHARS = 50_000
+MAX_OUTPUT_CHARS = 32_768
+MAX_MEMORY_BYTES = 256 * 1024 * 1024  # 256 MB per sandboxed execution
+COMPILE_TIMEOUT_SECONDS = 10
+RUN_TIMEOUT_SECONDS = 5
+
+# Defense-in-depth AST check for Python (never relied on as the sole security boundary;
+# OS process isolation, stripped env, temp cwd, and resource limits enforce containment).
+_DISALLOWED_PY_MODULES = frozenset({
+    "os", "subprocess", "shutil", "socket", "ctypes", "importlib",
+    "multiprocessing", "pty", "fcntl", "signal", "webbrowser", "http", "urllib",
+})
+_DISALLOWED_PY_CALLS = frozenset({"__import__", "eval", "exec", "compile", "open"})
+
+
+def _validate_python_ast(code: str) -> Optional[str]:
+    """Perform static AST inspection on Python code as defense-in-depth."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None  # Let Python itself report syntax errors cleanly during execution
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_mod = alias.name.split(".")[0]
+                if root_mod in _DISALLOWED_PY_MODULES:
+                    return f"Security Violation: Module '{root_mod}' is restricted in sandbox execution."
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                root_mod = node.module.split(".")[0]
+                if root_mod in _DISALLOWED_PY_MODULES:
+                    return f"Security Violation: Module '{root_mod}' is restricted in sandbox execution."
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in _DISALLOWED_PY_CALLS:
+                return f"Security Violation: Builtin '{node.func.id}' is restricted in sandbox execution."
+    return None
+
+
+def _build_sanitized_env() -> Dict[str, str]:
+    """
+    Create a minimal environment for child processes so secrets
+    (GROQ_API_KEY, GITHUB_TOKEN, DATABASE_URL, etc.) are never exposed.
+    """
+    safe_env: Dict[str, str] = {
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    passthrough_keys = ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT")
+    for key in passthrough_keys:
+        val = os.environ.get(key)
+        if val:
+            safe_env[key] = val
+    return safe_env
+
+
+def _truncate_output(text: str) -> str:
+    if len(text) <= MAX_OUTPUT_CHARS:
+        return text
+    return text[:MAX_OUTPUT_CHARS] + "\n...[Output truncated]"
+
+
+def _posix_preexec_limits():
+    """Apply memory, CPU, file size, and process limits on POSIX systems."""
+    import resource
+
+    resource.setrlimit(resource.RLIMIT_AS, (MAX_MEMORY_BYTES, MAX_MEMORY_BYTES))
+    resource.setrlimit(resource.RLIMIT_CPU, (RUN_TIMEOUT_SECONDS, RUN_TIMEOUT_SECONDS))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024, 1024 * 1024))  # 1 MB max file write
+    resource.setrlimit(resource.RLIMIT_NPROC, (32, 32))
+
+
+def _run_subprocess_isolated(
+    cmd: List[str],
+    cwd: str,
+    env: Dict[str, str],
+    timeout: int,
+) -> subprocess.CompletedProcess:
+    """
+    Execute a subprocess inside an isolated working directory with stripped env,
+    strict timeout, and OS-level memory/process limits where supported.
+    """
+    popen_kwargs: dict = {
+        "cwd": cwd,
+        "env": env,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+    }
+    if os.name == "posix":
+        popen_kwargs["preexec_fn"] = _posix_preexec_limits
+        popen_kwargs["start_new_session"] = True
+    elif os.name == "nt":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+
+    job_handle = None
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+
+    if os.name == "nt":
+        job_handle = _attach_windows_job_object(proc._handle)
+
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+    finally:
+        if job_handle is not None:
+            _close_windows_handle(job_handle)
+
+
+def _attach_windows_job_object(process_handle: int):
+    """Best-effort Windows Job Object enforcing memory cap and process-tree kill on close."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+
+        class IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 0x00000008
+        JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x00000100
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+        JobObjectExtendedLimitInformation = 9
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+
+        info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = (
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        )
+        info.BasicLimitInformation.ActiveProcessLimit = 16
+        info.ProcessMemoryLimit = MAX_MEMORY_BYTES
+
+        ok = kernel32.SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        )
+        if not ok or not kernel32.AssignProcessToJobObject(job, process_handle):
+            kernel32.CloseHandle(job)
+            return None
+        return job
+    except Exception:
+        return None
+
+
+def _close_windows_handle(handle: int) -> None:
+    try:
+        import ctypes
+        ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def execute_isolated_code(code: str, language: str, timeout: int = RUN_TIMEOUT_SECONDS) -> ExecResponse:
+    """
+    Execute user or test code in an isolated temporary directory with stripped environment,
+    resource limits, and strict timeouts. Reusable by both /api/execute and /api/validation.
+    """
+    if len(code) > MAX_CODE_CHARS:
+        return ExecResponse(
+            output="",
+            error=f"Code size exceeds maximum allowed length ({MAX_CODE_CHARS} characters).",
+            status="error",
+        )
+
+    lang = language.lower().strip()
     config = {
-        "python": {
-            "suffix": ".py",
-            "cmd": [sys.executable],
-            "forbidden": ["os.system", "subprocess", "shutil", "rm -rf", "sys.modules"]
-        },
-        "javascript": {
-            "suffix": ".js",
-            "cmd": ["node"],
-            "forbidden": ["child_process", "fs.unlink", "fs.rmdir", "process.exit"]
-        },
-        "cpp": {
-            "suffix": ".cpp",
-            "cmd": ["g++"], # Requires g++ installed
-            "run_cmd": ["./a.out"], # Unix default, adjust for Windows
-            "compiled": True
-        },
-        "java": {
-            "suffix": ".java",
-            "cmd": ["javac"],
-            "run_cmd": ["java", "Main"], 
-            "compiled": True,
-            "filename": "Main.java"
-        },
-        "csharp": { "suffix": ".cs", "cmd": ["csc"], "run_cmd": ["Main.exe"], "compiled": True },
-        "go": { "suffix": ".go", "cmd": ["go"], "run_cmd": ["go", "run"] },
-        "rust": { "suffix": ".rs", "cmd": ["rustc"], "run_cmd": ["./main"] },
-        "php": { "suffix": ".php", "cmd": ["php"] },
-        "ruby": { "suffix": ".rb", "cmd": ["ruby"] }
+        "python": {"suffix": ".py", "cmd": [sys.executable, "-I"]},
+        "javascript": {"suffix": ".js", "cmd": ["node"]},
+        "cpp": {"suffix": ".cpp", "cmd": ["g++"], "compiled": True},
+        "java": {"suffix": ".java", "cmd": ["javac"], "compiled": True, "filename": "Main.java"},
+        "csharp": {"suffix": ".cs", "cmd": ["csc"], "compiled": True},
+        "go": {"suffix": ".go", "cmd": ["go"]},
+        "rust": {"suffix": ".rs", "cmd": ["rustc"], "compiled": True},
+        "php": {"suffix": ".php", "cmd": ["php"]},
+        "ruby": {"suffix": ".rb", "cmd": ["ruby"]},
     }
 
     if lang not in config:
-        return ExecResponse(output="", error=f"Execution for '{lang}' is not supported in this environment yet.", status="error")
+        return ExecResponse(
+            output="",
+            error=f"Execution for '{lang}' is not supported in this environment.",
+            status="error",
+        )
 
     conf = config[lang]
-    
-    # Check if compiler/interpreter exists
     if shutil.which(conf["cmd"][0]) is None:
-         return ExecResponse(output="", error=f"Environment Error: '{conf['cmd'][0]}' not found in PATH.", status="error")
+        return ExecResponse(
+            output="",
+            error=f"Environment Error: '{conf['cmd'][0]}' not found in PATH.",
+            status="error",
+        )
 
-    # Security check (Basic)
-    if "forbidden" in conf:
-        if any(term in request.code for term in conf["forbidden"]):
-             return ExecResponse(
-                 output="", 
-                 error="Security Violation: Forbidden modules/commands blocked.", 
-                 status="error"
-             )
+    if lang == "python":
+        violation = _validate_python_ast(code)
+        if violation:
+            return ExecResponse(output="", error=violation, status="error")
 
-    temp_file_path = None
-    compiled_file_path = None
-    
+    safe_env = _build_sanitized_env()
+
     try:
-        # Create temp file
-        # Java needs specific filename
-        if lang == "java":
-             temp_dir = tempfile.mkdtemp()
-             temp_file_path = os.path.join(temp_dir, "Main.java")
-             with open(temp_file_path, 'w') as f:
-                 f.write(request.code)
-        else:
-            with tempfile.NamedTemporaryFile(mode='w', suffix=conf["suffix"], delete=False) as temp_file:
-                temp_file.write(request.code)
-                temp_file_path = temp_file.name
+        with tempfile.TemporaryDirectory(prefix="codeworks_exec_") as temp_dir:
+            safe_env["TEMP"] = temp_dir
+            safe_env["TMP"] = temp_dir
 
-        # Execution Logic
-        if lang == "python" or lang == "javascript":
-            result = subprocess.run(
-                conf["cmd"] + [temp_file_path],
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-        elif lang == "cpp":
-             # Compile
-             compiled_exe = temp_file_path.replace(".cpp", ".exe") if os.name == 'nt' else temp_file_path.replace(".cpp", "")
-             compile_res = subprocess.run(
-                 ["g++", temp_file_path, "-o", compiled_exe],
-                 capture_output=True, text=True
-             )
-             if compile_res.returncode != 0:
-                 return ExecResponse(output="", error=f"Compilation Error:\n{compile_res.stderr}", status="error")
-             
-             # Run
-             result = subprocess.run(
-                 [compiled_exe],
-                 capture_output=True, text=True, timeout=2
-             )
-             compiled_file_path = compiled_exe
-        
-        elif lang == "java":
-             # Compile
-             compile_res = subprocess.run(
-                 ["javac", temp_file_path],
-                 capture_output=True, text=True
-             )
-             if compile_res.returncode != 0:
-                  return ExecResponse(output="", error=f"Compilation Error:\n{compile_res.stderr}", status="error")
-             
-             # Run (classpath must be temp_dir)
-             result = subprocess.run(
-                 ["java", "-cp", temp_dir, "Main"],
-                 capture_output=True, text=True, timeout=2
-             )
-        elif lang == "go":
-             result = subprocess.run(
-                 ["go", "run", temp_file_path],
-                 capture_output=True, text=True, timeout=5
-             )
-        elif lang == "rust":
-             compiled_exe = temp_file_path.replace(".rs", ".exe") if os.name == 'nt' else temp_file_path.replace(".rs", "")
-             compile_res = subprocess.run(
-                 ["rustc", temp_file_path, "-o", compiled_exe],
-                 capture_output=True, text=True
-             )
-             if compile_res.returncode != 0:
-                  return ExecResponse(output="", error=f"Compilation Error:\n{compile_res.stderr}", status="error")
-             result = subprocess.run([compiled_exe], capture_output=True, text=True, timeout=2)
-             compiled_file_path = compiled_exe
-        elif lang == "csharp":
-             compiled_exe = temp_file_path.replace(".cs", ".exe")
-             compile_res = subprocess.run(
-                 ["csc", temp_file_path, f"/out:{compiled_exe}"],
-                 capture_output=True, text=True
-             )
-             if compile_res.returncode != 0:
-                  return ExecResponse(output="", error=f"Compilation Error:\n{compile_res.stderr}", status="error")
-             result = subprocess.run([compiled_exe], capture_output=True, text=True, timeout=2)
-             compiled_file_path = compiled_exe
-        elif lang == "php":
-             result = subprocess.run(["php", temp_file_path], capture_output=True, text=True, timeout=5)
-        elif lang == "ruby":
-             result = subprocess.run(["ruby", temp_file_path], capture_output=True, text=True, timeout=5)
-        else:
-            # Generic execution for new simple interpreters
-             result = subprocess.run(
-                 conf["cmd"] + [temp_file_path],
-                 capture_output=True,
-                 text=True,
-                 timeout=5
-             )
+            filename = conf.get("filename", f"main{conf['suffix']}")
+            source_path = os.path.join(temp_dir, filename)
+            with open(source_path, "w", encoding="utf-8") as f:
+                f.write(code)
 
-        output = result.stdout
-        error = result.stderr
-        status = "success" if result.returncode == 0 else "error"
-        
-        # Merge stderr into output if error occurred but not fatal
-        if error and not output:
-             output = error
-             error = ""
+            if lang == "python":
+                result = _run_subprocess_isolated([sys.executable, "-I", source_path], temp_dir, safe_env, timeout)
+            elif lang == "javascript":
+                result = _run_subprocess_isolated(["node", source_path], temp_dir, safe_env, timeout)
+            elif lang == "cpp":
+                exe_path = os.path.join(temp_dir, "main.exe" if os.name == "nt" else "main")
+                compile_res = _run_subprocess_isolated(["g++", source_path, "-o", exe_path], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS)
+                if compile_res.returncode != 0:
+                    return ExecResponse(output="", error=_truncate_output(f"Compilation Error:\n{compile_res.stderr}"), status="error")
+                result = _run_subprocess_isolated([exe_path], temp_dir, safe_env, timeout)
+            elif lang == "java":
+                compile_res = _run_subprocess_isolated(["javac", source_path], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS)
+                if compile_res.returncode != 0:
+                    return ExecResponse(output="", error=_truncate_output(f"Compilation Error:\n{compile_res.stderr}"), status="error")
+                result = _run_subprocess_isolated(["java", "-cp", temp_dir, "Main"], temp_dir, safe_env, timeout)
+            elif lang == "go":
+                result = _run_subprocess_isolated(["go", "run", source_path], temp_dir, safe_env, max(timeout, 8))
+            elif lang == "rust":
+                exe_path = os.path.join(temp_dir, "main.exe" if os.name == "nt" else "main")
+                compile_res = _run_subprocess_isolated(["rustc", source_path, "-o", exe_path], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS)
+                if compile_res.returncode != 0:
+                    return ExecResponse(output="", error=_truncate_output(f"Compilation Error:\n{compile_res.stderr}"), status="error")
+                result = _run_subprocess_isolated([exe_path], temp_dir, safe_env, timeout)
+            elif lang == "csharp":
+                exe_path = os.path.join(temp_dir, "Main.exe")
+                compile_res = _run_subprocess_isolated(["csc", source_path, f"/out:{exe_path}"], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS)
+                if compile_res.returncode != 0:
+                    return ExecResponse(output="", error=_truncate_output(f"Compilation Error:\n{compile_res.stderr}"), status="error")
+                result = _run_subprocess_isolated([exe_path], temp_dir, safe_env, timeout)
+            else:
+                result = _run_subprocess_isolated(conf["cmd"] + [source_path], temp_dir, safe_env, timeout)
 
-        # Cleanup
-        if temp_file_path and os.path.exists(temp_file_path):
-            os.remove(temp_file_path)
-        if compiled_file_path and os.path.exists(compiled_file_path):
-            os.remove(compiled_file_path)
-        if lang == "java" and 'temp_dir' in locals():
-            shutil.rmtree(temp_dir)
-        
-        return ExecResponse(output=output, error=error, status=status)
+            output = _truncate_output(result.stdout or "")
+            error = _truncate_output(result.stderr or "")
+            status = "success" if result.returncode == 0 else "error"
+
+            if error and not output and status == "success":
+                output = error
+                error = ""
+
+            return ExecResponse(output=output, error=error, status=status)
 
     except subprocess.TimeoutExpired:
         return ExecResponse(output="", error="Execution timed out (Limit exceeded)", status="error")
     except Exception as e:
         return ExecResponse(output="", error=str(e), status="error")
+
+
+@execution_router.post("", response_model=ExecResponse)
+async def execute_code(request: ExecRequest):
+    return execute_isolated_code(request.code, request.language)

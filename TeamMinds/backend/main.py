@@ -11,18 +11,20 @@ from dotenv import load_dotenv
 if not os.getenv("RENDER"):
     load_dotenv(override=False)
 
-# Check for Gemini API Key
-if not os.getenv("GEMINI_API_KEY"):
+from groq_utils import DEFAULT_PRIMARY_MODEL, DEFAULT_SECONDARY_MODEL, get_usage_stats
+
+# Check for Groq API Key
+if not os.getenv("GROQ_API_KEY"):
     print("\n" + "="*50)
-    print("WARNING: GEMINI_API_KEY is not set!")
-    print("AI features (Review, Rewrite, Test) will NOT work.")
+    print("WARNING: GROQ_API_KEY is not set!")
+    print("AI features (Review, Rewrite, Test, Validation, Translate, GitHub) require GROQ_API_KEY.")
     print("Please set it in your environment/dashboard.")
     print("="*50 + "\n")
 
-# Diagnostic print on startup (viewable in Render logs)
-_key = os.getenv("GEMINI_API_KEY", "")
-_masked = f"{_key[:7]}...{_key[-4:]}" if len(_key) > 10 else "NOT_SET"
-print(f"DEBUG: Active Gemini Key Suffix: {_masked}")
+# Diagnostic print on startup (masked - never logs full key)
+_key = os.getenv("GROQ_API_KEY", "").strip()
+_masked = f"{_key[:6]}...{_key[-4:]}" if len(_key) > 10 else "NOT_SET"
+print(f"DEBUG: Active Groq Key: {_masked}")
 
 # Initialize DB
 models.Base.metadata.create_all(bind=engine)
@@ -30,9 +32,15 @@ models.Base.metadata.create_all(bind=engine)
 app = FastAPI(title="CodeWorks 3.0 API", version="3.0.0")
 
 # CORS
+_raw_origins = os.getenv(
+    "ALLOWED_ORIGINS",
+    "https://codeworks-snowy.vercel.app,http://localhost:5173,http://127.0.0.1:5173",
+)
+_allowed_origins = [o.strip() for o in _raw_origins.split(",") if o.strip()]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -44,13 +52,17 @@ logger = logging.getLogger(__name__)
 
 @app.get("/api/health")
 async def health_check():
-    key = os.getenv("GEMINI_API_KEY", "")
-    masked = f"{key[:7]}...{key[-4:]}" if len(key) > 10 else "NOT_SET"
+    key = os.getenv("GROQ_API_KEY", "").strip()
+    masked = f"{key[:6]}...{key[-4:]}" if len(key) > 10 else "NOT_SET"
     return {
-        "status": "ok", 
-        "gemini_api_key_set": bool(key), 
+        "status": "ok",
+        "ai_provider": "groq",
+        "groq_api_key_set": bool(key),
+        "primary_model": os.getenv("GROQ_PRIMARY_MODEL", DEFAULT_PRIMARY_MODEL),
+        "secondary_model": os.getenv("GROQ_SECONDARY_MODEL", DEFAULT_SECONDARY_MODEL),
         "masked_key": masked,
-        "env": "production" if os.getenv("RENDER") else "development"
+        "token_usage": get_usage_stats(),
+        "env": "production" if os.getenv("RENDER") else "development",
     }
 
 # Services

@@ -4,7 +4,7 @@ import { Github, Search, AlertTriangle, Shield, CheckCircle, ExternalLink, Refre
 import { Button, GlassCard } from '../components/ui/Core';
 import axios from 'axios';
 
-const API_BASE = (import.meta as any).env?.VITE_API_URL || "/api";
+import { API_BASE } from '../config';
 
 const GitHubAnalyzer = () => {
     const [url, setUrl] = useState('');
@@ -79,9 +79,9 @@ const GitHubAnalyzer = () => {
 
                         {/* Category Scores */}
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                            <CategoryBar label="Security Compliance" val={stats.categories.security} color="indigo" />
+                            <CategoryBar label="Security Compliance" val={stats.categories.security} color="primary" />
                             <CategoryBar label="Runtime Performance" val={stats.categories.performance} color="accent" />
-                            <CategoryBar label="Maintainability Index" val={stats.categories.maintainability} color="primary" />
+                            <CategoryBar label="Maintainability Index" val={stats.categories.maintainability} color="highlight" />
                         </div>
 
                         {/* Technical Analysis */}
