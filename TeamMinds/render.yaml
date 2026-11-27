@@ -18,4 +18,4 @@ services:
       - key: GROQ_SECONDARY_MODEL
         value: openai/gpt-oss-20b
       - key: ALLOWED_ORIGINS
-        value: https://codeworks-snowy.vercel.app
+        value: https://team-minds.vercel.app,https://codeworks-snowy.vercel.app

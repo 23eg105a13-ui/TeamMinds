@@ -34,7 +34,7 @@ app = FastAPI(title="CodeWorks 3.0 API", version="3.0.0")
 # CORS
 _raw_origins = os.getenv(
     "ALLOWED_ORIGINS",
-    "https://codeworks-snowy.vercel.app,http://localhost:5173,http://127.0.0.1:5173",
+    "https://team-minds.vercel.app,https://codeworks-snowy.vercel.app,http://localhost:5173,http://127.0.0.1:5173",
 )
 _allowed_origins = [o.strip() for o in _raw_origins.split(",") if o.strip()]
 
