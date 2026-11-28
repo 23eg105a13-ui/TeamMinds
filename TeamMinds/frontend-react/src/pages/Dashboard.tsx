@@ -33,6 +33,7 @@ const Dashboard = () => {
     const [logs, setLogs] = useState<LogEntry[]>([]);
     const [results, setResults] = useState<ReviewResponse | null>(null);
     const [translating, setTranslating] = useState(false);
+    const [stdin, setStdin] = useState('');
     const lastLoggedLang = useRef<string | null>(null);
 
     const addLog = (text: string, type: LogEntry['type'] = 'info') => {
@@ -104,8 +105,7 @@ const Dashboard = () => {
     const handleRun = async () => {
         addLog("> Starting execution process...", 'info');
         try {
-            // Use 127.0.0.1 for more reliability in some environments
-            const res = await axios.post(`${API_BASE}/execute`, { code, language });
+            const res = await axios.post(`${API_BASE}/execute`, { code, language, stdin });
             if (res.data.output) addLog(res.data.output, 'default');
             if (res.data.error) addLog(res.data.error, 'error');
             addLog(`Exited with status: ${res.data.status}`, res.data.status === 'success' ? 'success' : 'error');
@@ -170,12 +170,25 @@ const Dashboard = () => {
             </header>
 
             <main className="flex-1 flex overflow-hidden">
-                {/* Left Panel: Editor & Terminal */}
+                {/* Left Panel: Editor, Stdin & Terminal */}
                 <div className="flex-1 flex flex-col min-w-0 border-r border-[var(--border)]">
                     <div className="flex-1 bg-white p-4">
                         <CodeEditor code={code} setCode={(c) => setCode(c || "")} language={language} />
                     </div>
-                    <div className="h-[250px] shrink-0 flex">
+                    <div className="bg-slate-900 border-t border-slate-700 px-4 py-2 flex items-center gap-3 shrink-0">
+                        <label htmlFor="program-stdin" className="text-[11px] font-bold uppercase tracking-wider text-slate-400 whitespace-nowrap">
+                            Program Input (stdin)
+                        </label>
+                        <textarea
+                            id="program-stdin"
+                            rows={1}
+                            value={stdin}
+                            onChange={(e) => setStdin(e.target.value)}
+                            placeholder="Optional input for input() / Scanner / cin (separate multiple inputs with new lines)"
+                            className="flex-1 bg-slate-800 border border-slate-700 rounded-md px-3 py-1.5 text-xs font-mono text-slate-200 placeholder-slate-500 focus:border-indigo-500 outline-none resize-y min-h-[30px] max-h-[80px]"
+                        />
+                    </div>
+                    <div className="h-[230px] shrink-0 flex">
                         <Terminal logs={logs} />
                     </div>
                 </div>

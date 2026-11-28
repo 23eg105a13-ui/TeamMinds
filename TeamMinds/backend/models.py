@@ -104,6 +104,7 @@ class ValidationResponse(BaseModel):
 class ExecRequest(BaseModel):
     code: str
     language: str = "python"
+    stdin: str = ""
 
 class ExecResponse(BaseModel):
     output: str

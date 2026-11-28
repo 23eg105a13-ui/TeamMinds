@@ -12,6 +12,7 @@ from models import ExecRequest, ExecResponse
 execution_router = APIRouter()
 
 MAX_CODE_CHARS = 50_000
+MAX_STDIN_CHARS = 10_000
 MAX_OUTPUT_CHARS = 32_768
 MAX_MEMORY_BYTES = 256 * 1024 * 1024  # 256 MB per sandboxed execution (Windows Job / POSIX data limit)
 COMPILE_TIMEOUT_SECONDS = 25
@@ -73,13 +74,14 @@ def _truncate_output(text: str) -> str:
     return text[:MAX_OUTPUT_CHARS] + "\n...[Output truncated]"
 
 
-def _posix_runtime_limits(timeout: int):
-    """Apply safe CPU, data, and file-size limits on POSIX runtime processes (not compilers)."""
+def _posix_runtime_limits(timeout: int, apply_data_limit: bool = True):
+    """Apply safe CPU, optional data heap, and file-size limits on POSIX runtime processes."""
     import resource
 
     cpu_limit = max(int(timeout) + 2, 10)
     resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_limit))
-    resource.setrlimit(resource.RLIMIT_DATA, (MAX_MEMORY_BYTES, MAX_MEMORY_BYTES))
+    if apply_data_limit:
+        resource.setrlimit(resource.RLIMIT_DATA, (MAX_MEMORY_BYTES, MAX_MEMORY_BYTES))
     resource.setrlimit(resource.RLIMIT_FSIZE, (8 * 1024 * 1024, 8 * 1024 * 1024))  # 8 MB max file write
 
 
@@ -89,6 +91,8 @@ def _run_subprocess_isolated(
     env: Dict[str, str],
     timeout: int,
     is_compile: bool = False,
+    stdin_data: str = "",
+    apply_data_limit: bool = True,
 ) -> subprocess.CompletedProcess:
     """
     Execute a subprocess inside an isolated working directory with stripped env,
@@ -97,13 +101,14 @@ def _run_subprocess_isolated(
     popen_kwargs: dict = {
         "cwd": cwd,
         "env": env,
+        "stdin": subprocess.DEVNULL if is_compile else subprocess.PIPE,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "text": True,
     }
     if os.name == "posix":
         if not is_compile:
-            popen_kwargs["preexec_fn"] = lambda: _posix_runtime_limits(timeout)
+            popen_kwargs["preexec_fn"] = lambda: _posix_runtime_limits(timeout, apply_data_limit=apply_data_limit)
         popen_kwargs["start_new_session"] = True
     elif os.name == "nt":
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -115,7 +120,8 @@ def _run_subprocess_isolated(
         job_handle = _attach_windows_job_object(proc._handle)
 
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
+        comm_input = None if is_compile else stdin_data
+        stdout, stderr = proc.communicate(input=comm_input, timeout=timeout)
         return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
     except subprocess.TimeoutExpired:
         if os.name == "posix":
@@ -214,7 +220,12 @@ def _close_windows_handle(handle: int) -> None:
         pass
 
 
-def execute_isolated_code(code: str, language: str, timeout: int = RUN_TIMEOUT_SECONDS) -> ExecResponse:
+def execute_isolated_code(
+    code: str,
+    language: str,
+    timeout: int = RUN_TIMEOUT_SECONDS,
+    stdin_data: str = "",
+) -> ExecResponse:
     """
     Execute user or test code in an isolated temporary directory with stripped environment,
     resource limits, and strict timeouts. Reusable by both /api/execute and /api/validation.
@@ -225,6 +236,14 @@ def execute_isolated_code(code: str, language: str, timeout: int = RUN_TIMEOUT_S
             error=f"Code size exceeds maximum allowed length ({MAX_CODE_CHARS} characters).",
             status="error",
         )
+    if len(stdin_data) > MAX_STDIN_CHARS:
+        return ExecResponse(
+            output="",
+            error=f"Standard input exceeds maximum allowed length ({MAX_STDIN_CHARS} characters).",
+            status="error",
+        )
+
+    normalized_stdin = stdin_data if (not stdin_data or stdin_data.endswith("\n")) else f"{stdin_data}\n"
 
     lang = language.lower().strip()
     config = {
@@ -274,40 +293,45 @@ def execute_isolated_code(code: str, language: str, timeout: int = RUN_TIMEOUT_S
                 f.write(code)
 
             if lang == "python":
-                result = _run_subprocess_isolated([sys.executable, "-I", source_path], temp_dir, safe_env, timeout)
+                result = _run_subprocess_isolated([sys.executable, "-I", source_path], temp_dir, safe_env, timeout, stdin_data=normalized_stdin)
             elif lang == "javascript":
-                result = _run_subprocess_isolated(["node", source_path], temp_dir, safe_env, timeout)
+                result = _run_subprocess_isolated(["node", "--max-old-space-size=128", source_path], temp_dir, safe_env, timeout, stdin_data=normalized_stdin, apply_data_limit=False)
             elif lang == "cpp":
                 exe_path = os.path.join(temp_dir, "main.exe" if os.name == "nt" else "main")
                 compile_res = _run_subprocess_isolated(["g++", source_path, "-o", exe_path], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS, is_compile=True)
                 if compile_res.returncode != 0:
                     return ExecResponse(output="", error=_truncate_output(f"Compilation Error:\n{compile_res.stderr}"), status="error")
-                result = _run_subprocess_isolated([exe_path], temp_dir, safe_env, timeout)
+                result = _run_subprocess_isolated([exe_path], temp_dir, safe_env, timeout, stdin_data=normalized_stdin)
             elif lang == "java":
                 compile_res = _run_subprocess_isolated(["javac", source_path], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS, is_compile=True)
                 if compile_res.returncode != 0:
                     return ExecResponse(output="", error=_truncate_output(f"Compilation Error:\n{compile_res.stderr}"), status="error")
-                result = _run_subprocess_isolated(["java", "-cp", temp_dir, "Main"], temp_dir, safe_env, timeout)
+                result = _run_subprocess_isolated(["java", "-Xmx128m", "-Xms16m", "-cp", temp_dir, "Main"], temp_dir, safe_env, timeout, stdin_data=normalized_stdin, apply_data_limit=False)
             elif lang == "go":
-                result = _run_subprocess_isolated(["go", "run", source_path], temp_dir, safe_env, max(timeout, 15), is_compile=True)
+                safe_env["GOCACHE"] = os.path.join(temp_dir, ".gocache")
+                safe_env["GOPATH"] = os.path.join(temp_dir, ".gopath")
+                result = _run_subprocess_isolated(["go", "run", source_path], temp_dir, safe_env, max(timeout, 15), is_compile=True, stdin_data=normalized_stdin, apply_data_limit=False)
             elif lang == "rust":
                 exe_path = os.path.join(temp_dir, "main.exe" if os.name == "nt" else "main")
                 compile_res = _run_subprocess_isolated(["rustc", source_path, "-o", exe_path], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS, is_compile=True)
                 if compile_res.returncode != 0:
                     return ExecResponse(output="", error=_truncate_output(f"Compilation Error:\n{compile_res.stderr}"), status="error")
-                result = _run_subprocess_isolated([exe_path], temp_dir, safe_env, timeout)
+                result = _run_subprocess_isolated([exe_path], temp_dir, safe_env, timeout, stdin_data=normalized_stdin)
             elif lang == "csharp":
                 exe_path = os.path.join(temp_dir, "Main.exe")
                 compile_res = _run_subprocess_isolated(["csc", source_path, f"/out:{exe_path}"], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS, is_compile=True)
                 if compile_res.returncode != 0:
                     return ExecResponse(output="", error=_truncate_output(f"Compilation Error:\n{compile_res.stderr}"), status="error")
-                result = _run_subprocess_isolated([exe_path], temp_dir, safe_env, timeout)
+                result = _run_subprocess_isolated([exe_path], temp_dir, safe_env, timeout, stdin_data=normalized_stdin)
             else:
-                result = _run_subprocess_isolated(conf["cmd"] + [source_path], temp_dir, safe_env, timeout)
+                result = _run_subprocess_isolated(conf["cmd"] + [source_path], temp_dir, safe_env, timeout, stdin_data=normalized_stdin)
 
             output = _truncate_output(result.stdout or "")
             error = _truncate_output(result.stderr or "")
             status = "success" if result.returncode == 0 else "error"
+
+            if status == "error" and "EOFError" in error and not stdin_data:
+                error = f"{error.rstrip()}\nHint: Your code requested standard input (e.g. input()). Enter values in the 'Program Input (stdin)' box before clicking Run."
 
             if error and not output and status == "success":
                 output = error
@@ -323,4 +347,4 @@ def execute_isolated_code(code: str, language: str, timeout: int = RUN_TIMEOUT_S
 
 @execution_router.post("", response_model=ExecResponse)
 async def execute_code(request: ExecRequest):
-    return execute_isolated_code(request.code, request.language)
+    return execute_isolated_code(request.code, request.language, stdin_data=request.stdin)
