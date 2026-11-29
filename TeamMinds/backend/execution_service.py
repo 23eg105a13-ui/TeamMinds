@@ -15,7 +15,6 @@ MAX_CODE_CHARS = 50_000
 MAX_STDIN_CHARS = 10_000
 MAX_OUTPUT_CHARS = 32_768
 MAX_MEMORY_BYTES = 256 * 1024 * 1024  # 256 MB per sandboxed execution (Windows Job / POSIX data limit)
-COMPILE_TIMEOUT_SECONDS = 25
 RUN_TIMEOUT_SECONDS = 8
 
 # Defense-in-depth AST check for Python (never relied on as the sole security boundary;
@@ -220,6 +219,20 @@ def _close_windows_handle(handle: int) -> None:
         pass
 
 
+LANGUAGE_CONFIG = {
+    "python": {"suffix": ".py", "cmd": [sys.executable, "-I"]},
+    "javascript": {"suffix": ".js", "cmd": ["node"]},
+}
+
+
+def get_available_runtimes() -> Dict[str, bool]:
+    """Check which language interpreters are available in PATH."""
+    return {
+        lang: shutil.which(conf["cmd"][0]) is not None
+        for lang, conf in LANGUAGE_CONFIG.items()
+    }
+
+
 def execute_isolated_code(
     code: str,
     language: str,
@@ -246,30 +259,23 @@ def execute_isolated_code(
     normalized_stdin = stdin_data if (not stdin_data or stdin_data.endswith("\n")) else f"{stdin_data}\n"
 
     lang = language.lower().strip()
-    config = {
-        "python": {"suffix": ".py", "cmd": [sys.executable, "-I"]},
-        "javascript": {"suffix": ".js", "cmd": ["node"]},
-        "cpp": {"suffix": ".cpp", "cmd": ["g++"], "compiled": True},
-        "java": {"suffix": ".java", "cmd": ["javac"], "compiled": True, "filename": "Main.java"},
-        "csharp": {"suffix": ".cs", "cmd": ["csc"], "compiled": True},
-        "go": {"suffix": ".go", "cmd": ["go"]},
-        "rust": {"suffix": ".rs", "cmd": ["rustc"], "compiled": True},
-        "php": {"suffix": ".php", "cmd": ["php"]},
-        "ruby": {"suffix": ".rb", "cmd": ["ruby"]},
-    }
-
-    if lang not in config:
+    if lang not in LANGUAGE_CONFIG:
         return ExecResponse(
             output="",
             error=f"Execution for '{lang}' is not supported in this environment.",
             status="error",
         )
 
-    conf = config[lang]
-    if shutil.which(conf["cmd"][0]) is None:
+    conf = LANGUAGE_CONFIG[lang]
+    available = get_available_runtimes()
+    if not available.get(lang, False):
+        ready = ", ".join(k for k, v in available.items() if v) or "none"
         return ExecResponse(
             output="",
-            error=f"Environment Error: '{conf['cmd'][0]}' not found in PATH.",
+            error=(
+                f"Environment Error: '{conf['cmd'][0]}' for {lang} is not installed on this server. "
+                f"Available execution runtimes on this server: {ready}."
+            ),
             status="error",
         )
 
@@ -287,44 +293,15 @@ def execute_isolated_code(
             safe_env["TMPDIR"] = temp_dir
             safe_env["HOME"] = temp_dir
 
-            filename = conf.get("filename", f"main{conf['suffix']}")
+            filename = f"main{conf['suffix']}"
             source_path = os.path.join(temp_dir, filename)
             with open(source_path, "w", encoding="utf-8") as f:
                 f.write(code)
 
             if lang == "python":
                 result = _run_subprocess_isolated([sys.executable, "-I", source_path], temp_dir, safe_env, timeout, stdin_data=normalized_stdin)
-            elif lang == "javascript":
-                result = _run_subprocess_isolated(["node", "--max-old-space-size=128", source_path], temp_dir, safe_env, timeout, stdin_data=normalized_stdin, apply_data_limit=False)
-            elif lang == "cpp":
-                exe_path = os.path.join(temp_dir, "main.exe" if os.name == "nt" else "main")
-                compile_res = _run_subprocess_isolated(["g++", source_path, "-o", exe_path], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS, is_compile=True)
-                if compile_res.returncode != 0:
-                    return ExecResponse(output="", error=_truncate_output(f"Compilation Error:\n{compile_res.stderr}"), status="error")
-                result = _run_subprocess_isolated([exe_path], temp_dir, safe_env, timeout, stdin_data=normalized_stdin)
-            elif lang == "java":
-                compile_res = _run_subprocess_isolated(["javac", source_path], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS, is_compile=True)
-                if compile_res.returncode != 0:
-                    return ExecResponse(output="", error=_truncate_output(f"Compilation Error:\n{compile_res.stderr}"), status="error")
-                result = _run_subprocess_isolated(["java", "-Xmx128m", "-Xms16m", "-cp", temp_dir, "Main"], temp_dir, safe_env, timeout, stdin_data=normalized_stdin, apply_data_limit=False)
-            elif lang == "go":
-                safe_env["GOCACHE"] = os.path.join(temp_dir, ".gocache")
-                safe_env["GOPATH"] = os.path.join(temp_dir, ".gopath")
-                result = _run_subprocess_isolated(["go", "run", source_path], temp_dir, safe_env, max(timeout, 15), is_compile=True, stdin_data=normalized_stdin, apply_data_limit=False)
-            elif lang == "rust":
-                exe_path = os.path.join(temp_dir, "main.exe" if os.name == "nt" else "main")
-                compile_res = _run_subprocess_isolated(["rustc", source_path, "-o", exe_path], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS, is_compile=True)
-                if compile_res.returncode != 0:
-                    return ExecResponse(output="", error=_truncate_output(f"Compilation Error:\n{compile_res.stderr}"), status="error")
-                result = _run_subprocess_isolated([exe_path], temp_dir, safe_env, timeout, stdin_data=normalized_stdin)
-            elif lang == "csharp":
-                exe_path = os.path.join(temp_dir, "Main.exe")
-                compile_res = _run_subprocess_isolated(["csc", source_path, f"/out:{exe_path}"], temp_dir, safe_env, COMPILE_TIMEOUT_SECONDS, is_compile=True)
-                if compile_res.returncode != 0:
-                    return ExecResponse(output="", error=_truncate_output(f"Compilation Error:\n{compile_res.stderr}"), status="error")
-                result = _run_subprocess_isolated([exe_path], temp_dir, safe_env, timeout, stdin_data=normalized_stdin)
             else:
-                result = _run_subprocess_isolated(conf["cmd"] + [source_path], temp_dir, safe_env, timeout, stdin_data=normalized_stdin)
+                result = _run_subprocess_isolated(["node", "--max-old-space-size=128", source_path], temp_dir, safe_env, timeout, stdin_data=normalized_stdin, apply_data_limit=False)
 
             output = _truncate_output(result.stdout or "")
             error = _truncate_output(result.stderr or "")
@@ -343,6 +320,11 @@ def execute_isolated_code(
         return ExecResponse(output="", error="Execution timed out (Limit exceeded)", status="error")
     except Exception as e:
         return ExecResponse(output="", error=str(e), status="error")
+
+
+@execution_router.get("/runtimes")
+async def list_runtimes():
+    return {"runtimes": get_available_runtimes()}
 
 
 @execution_router.post("", response_model=ExecResponse)

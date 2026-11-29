@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { motion } from 'framer-motion';
-import { Github, Search, AlertTriangle, Shield, CheckCircle, ExternalLink, RefreshCw, Lightbulb, Zap, Code } from 'lucide-react';
+import { Github, Search, AlertTriangle, Shield, CheckCircle, ExternalLink, RefreshCw, Lightbulb, Zap, Code, BookOpen } from 'lucide-react';
 import { Button, GlassCard } from '../components/ui/Core';
 import axios from 'axios';
 
@@ -63,6 +63,28 @@ const GitHubAnalyzer = () => {
 
                 {stats && (
                     <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} className="space-y-8">
+                        {/* Repository Explanation First */}
+                        <GlassCard className="bg-white border-indigo-200 shadow-sm">
+                            <div className="flex items-center justify-between gap-4 mb-3">
+                                <h2 className="text-xl font-extrabold text-slate-900 flex items-center gap-2">
+                                    <BookOpen className="w-5 h-5 text-indigo-600" /> About This Repository
+                                </h2>
+                                {url.trim() && (
+                                    <a
+                                        href={url.trim()}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                        className="text-xs font-bold text-indigo-600 hover:text-indigo-700 inline-flex items-center gap-1"
+                                    >
+                                        View on GitHub <ExternalLink className="w-3.5 h-3.5" />
+                                    </a>
+                                )}
+                            </div>
+                            <p className="text-slate-700 font-medium leading-relaxed whitespace-pre-wrap">
+                                {stats.summary || "No repository overview available."}
+                            </p>
+                        </GlassCard>
+
                         {/* Summary Score */}
                         <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
                             <GlassCard className="col-span-1 md:col-span-2 flex items-center justify-between">

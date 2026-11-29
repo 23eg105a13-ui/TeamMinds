@@ -1,13 +1,8 @@
 FROM python:3.12-slim
 
-# Install compilers/runtimes for multi-language code execution
+# Install Node.js alongside Python so both Python and JavaScript execute natively
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    g++ \
     nodejs \
-    default-jdk-headless \
-    golang-go \
-    php-cli \
-    ruby \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

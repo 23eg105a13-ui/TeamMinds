@@ -1,8 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
 import {
-    Sparkles, CheckCircle, XCircle, Play, ArrowLeftRight,
-    ShieldCheck, Zap, RefreshCw, ChevronRight, ExternalLink
+    Sparkles, CheckCircle, XCircle, Play, ArrowLeft,
+    ShieldCheck, Zap, RefreshCw, ExternalLink
 } from 'lucide-react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import axios from 'axios';
@@ -29,6 +29,7 @@ const ComparisonPage = () => {
     const [issueCount, setIssueCount] = useState<number | null>(null);
     const [metrics, setMetrics] = useState({ security: "0%", performance: "0%", reliability: "0%", challenges: [] as any[] });
     const hasInitialized = useRef(false);
+    const validationSectionRef = useRef<HTMLDivElement | null>(null);
 
     useEffect(() => {
         if (hasInitialized.current) return;
@@ -78,9 +79,12 @@ const ComparisonPage = () => {
         }
     };
 
-    const handleValidate = async () => {
+    const handleValidate = async (scrollToResults = false) => {
         setValidating(true);
         setValidationError(null);
+        if (scrollToResults) {
+            validationSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
         try {
             const res = await axios.post(`${API_BASE}/validation`, {
                 code: originalCode,
@@ -105,12 +109,27 @@ const ComparisonPage = () => {
     return (
         <div className="min-h-screen bg-slate-50 p-8">
             <div className="max-w-7xl mx-auto">
-                <header className="flex justify-between items-center mb-10">
+                <header className="flex flex-wrap justify-between items-center gap-4 mb-10">
                     <div>
+                        <button
+                            type="button"
+                            onClick={() => navigate(`/dashboard?code=${encodeURIComponent(originalCode)}&lang=${encodeURIComponent(language)}`)}
+                            className="inline-flex items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-500 hover:text-indigo-600 mb-3 transition-colors"
+                        >
+                            <ArrowLeft className="w-4 h-4" /> Back to Dashboard
+                        </button>
                         <h1 className="text-3xl font-bold text-slate-900 tracking-tight mb-2">Fix Validation Engine</h1>
                         <p className="text-slate-500 font-medium text-sm">Compare original and rewritten code while verifying integrity through automated tests.</p>
                     </div>
-                    <div className="flex gap-4">
+                    <div className="flex items-center gap-6">
+                        <Button
+                            onClick={() => handleValidate(true)}
+                            disabled={validating || loading}
+                            className="flex items-center gap-2 whitespace-nowrap shadow-lg shadow-indigo-500/20"
+                        >
+                            {validating ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 outline-none fill-white" />}
+                            {validating ? "Validating..." : "Run Formal Validation"}
+                        </Button>
                         <div className="flex flex-col items-end">
                             <span className="text-[10px] font-bold text-indigo-500 uppercase tracking-widest mb-1">Max Confidence</span>
                             <div className="text-2xl font-black gradient-text">98.4%</div>
@@ -192,6 +211,7 @@ const ComparisonPage = () => {
                 </GlassCard>
 
                 {/* Validation Dashboard */}
+                <div ref={validationSectionRef}>
                 <GlassCard className="bg-white border-slate-200">
                     <div className="flex justify-between items-center mb-8">
                         <div className="flex items-center gap-3">
@@ -203,9 +223,9 @@ const ComparisonPage = () => {
                                 <p className="text-xs font-medium text-slate-400 uppercase tracking-tighter">Consistency & Regression Testing</p>
                             </div>
                         </div>
-                        <Button onClick={handleValidate} disabled={validating} className="flex items-center gap-2">
+                        <Button onClick={() => handleValidate(false)} disabled={validating || loading} className="flex items-center gap-2 whitespace-nowrap">
                             {validating ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 outline-none fill-white" />}
-                            Run Formal Validation
+                            {validating ? "Validating..." : "Run Formal Validation"}
                         </Button>
                     </div>
 
@@ -251,6 +271,7 @@ const ComparisonPage = () => {
                         <MetricBox label="Reliability" val={metrics.reliability} icon={CheckCircle} color="success" />
                     </div>
                 </GlassCard>
+                </div>
             </div>
         </div>
     );

@@ -2,8 +2,10 @@ import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
     Bug, Play, Sparkles, RefreshCw, Layout, History,
-    Github, Settings, ChevronRight, AlertCircle, Info, CheckCircle2
+    Github, Settings, ChevronRight, AlertCircle, Info, CheckCircle2,
+    Upload, X
 } from 'lucide-react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
 import { Button, GlassCard } from '../components/ui/Core';
@@ -15,32 +17,81 @@ import { API_BASE } from '../config';
 
 const LANGUAGE_TEMPLATES: Record<string, string> = {
     python: "def main():\n    print('Hello, CodeWorks!')\n\nif __name__ == '__main__':\n    main()",
-    javascript: "function main() {\n    console.log('Hello, CodeWorks!');\n}\n\nmain();",
-    java: "public class Main {\n    public static void main(String[] args) {\n        System.out.println(\"Hello, CodeWorks!\");\n    }\n}",
-    cpp: "#include <iostream>\n\nint main() {\n    std::cout << \"Hello, CodeWorks!\" << std::endl;\n    return 0;\n}",
-    csharp: "using System;\n\nclass Program {\n    static void Main() {\n        Console.WriteLine(\"Hello, CodeWorks!\");\n    }\n}",
-    go: "package main\n\nimport \"fmt\"\n\nfunc main() {\n    fmt.Println(\"Hello, CodeWorks!\")\n}",
-    rust: "fn main() {\n    println!(\"Hello, CodeWorks!\");\n}",
-    php: "<?php\necho \"Hello, CodeWorks!\";\n?>",
-    ruby: "def main\n  puts 'Hello, CodeWorks!'\nend\n\nmain"
+    javascript: "function main() {\n    console.log('Hello, CodeWorks!');\n}\n\nmain();"
+};
+
+const STDIN_PATTERN = /(\binput\s*\(|sys\.stdin|readline\s*\(|fs\.readFileSync\s*\(\s*0\b)/;
+
+const detectCodeLanguage = (src: string): 'python' | 'javascript' | null => {
+    const looksPython =
+        /^\s*def\s+\w+\s*\([^)]*\)\s*:/m.test(src) ||
+        /^\s*elif\b.*:/m.test(src) ||
+        /\bfor\s+\w+\s+in\s+range\s*\(/.test(src) ||
+        /^\s*if\s+__name__\s*==\s*['"]__main__['"]\s*:/m.test(src) ||
+        /\bprint\s*\([^)]*\bend\s*=/.test(src) ||
+        (/\b(int|float)\s*\(\s*input\s*\(/.test(src) && !/\b(const|let|var|function)\b/.test(src));
+
+    const looksJs =
+        /\bconsole\.(log|error|warn)\s*\(/.test(src) ||
+        /^\s*(const|let|var)\s+\w+\s*=/m.test(src) ||
+        /^\s*function\s+\w*\s*\([^)]*\)\s*\{/m.test(src) ||
+        /\brequire\s*\(\s*['"]/.test(src) ||
+        /=>\s*\{/.test(src);
+
+    if (looksPython && !looksJs) return 'python';
+    if (looksJs && !looksPython) return 'javascript';
+    return null;
 };
 
 const Dashboard = () => {
     const { logout } = useAuth();
-    const [language, setLanguage] = useState('python');
-    const [code, setCode] = useState<string>(LANGUAGE_TEMPLATES['python']!);
+    const navigate = useNavigate();
+    const [searchParams] = useSearchParams();
+    const urlCode = searchParams.get('code');
+    const urlLang = searchParams.get('lang');
+
+    const [language, setLanguage] = useState(urlLang || 'python');
+    const [code, setCode] = useState<string>(urlCode || LANGUAGE_TEMPLATES[urlLang || 'python'] || LANGUAGE_TEMPLATES['python']!);
     const [loading, setLoading] = useState(false);
     const [logs, setLogs] = useState<LogEntry[]>([]);
     const [results, setResults] = useState<ReviewResponse | null>(null);
     const [translating, setTranslating] = useState(false);
     const [stdin, setStdin] = useState('');
-    const lastLoggedLang = useRef<string | null>(null);
+    const [showInputModal, setShowInputModal] = useState(false);
+    const [inputModalPrompt, setInputModalPrompt] = useState('Your code reads from standard input. Enter values below (one per line) or upload a text file.');
+    const [running, setRunning] = useState(false);
+    const [runtimes, setRuntimes] = useState<Record<string, boolean> | null>(null);
+    const fileInputRef = useRef<HTMLInputElement | null>(null);
+    const lastLoggedLang = useRef<string | null>(urlCode ? (urlLang || 'python') : null);
+    const prevLangRef = useRef<string>(urlLang || 'python');
+    const skipNextLangEffect = useRef(false);
+    const translateRequestId = useRef(0);
+
+    useEffect(() => {
+        axios.get(`${API_BASE}/execute/runtimes`)
+            .then((res) => setRuntimes(res.data?.runtimes || null))
+            .catch(() => setRuntimes(null));
+    }, []);
 
     const addLog = (text: string, type: LogEntry['type'] = 'info') => {
         setLogs(prev => [...prev, { text, type }]);
     };
 
     useEffect(() => {
+        if (skipNextLangEffect.current) {
+            skipNextLangEffect.current = false;
+            prevLangRef.current = language;
+            lastLoggedLang.current = language;
+            return;
+        }
+        // Skip template/translation overwrite on initial mount when code was restored via ?code=
+        if (lastLoggedLang.current === language && urlCode && code === urlCode) {
+            prevLangRef.current = language;
+            return;
+        }
+        const fromLanguage = prevLangRef.current;
+        prevLangRef.current = language;
+
         // Recognition of BOTH new and old placeholders/templates
         const legacyPlaceholders = ["# Paste your code here", "CodeWorks Ready", "Hello, CodeWorks"];
         const isPlaceholder = legacyPlaceholders.some(p => code.includes(p)) ||
@@ -52,37 +103,55 @@ const Dashboard = () => {
                 lastLoggedLang.current = language;
                 addLog(`Switched to ${language} template.`, 'info');
             }
-        } else if (!loading && !translating) {
-            handleTranslate();
+        } else if (!loading) {
+            lastLoggedLang.current = language;
+            handleTranslate(fromLanguage, language);
         }
     }, [language]);
 
-    const handleTranslate = async () => {
+    const handleTranslate = async (fromLang: string, targetLang: string) => {
         if (!code.trim()) return;
+        const reqId = ++translateRequestId.current;
         setTranslating(true);
-        addLog(`Translating logic to ${language}...`, 'info');
+        addLog(`Translating logic to ${targetLang}...`, 'info');
         try {
             const res = await axios.post(`${API_BASE}/translate`, {
                 code,
-                from_lang: "auto",
-                to_lang: language
+                from_lang: fromLang || "auto",
+                to_lang: targetLang
             });
-            if (res.data.translated_code) {
+            if (reqId === translateRequestId.current && res.data.translated_code) {
                 setCode(res.data.translated_code);
                 addLog("Code translated successfully.", 'success');
             }
         } catch (err: any) {
-            addLog("Translation failed. Keeping original code.", 'error');
+            if (reqId === translateRequestId.current) {
+                addLog("Translation failed. Keeping original code.", 'error');
+            }
         } finally {
-            setTranslating(false);
+            if (reqId === translateRequestId.current) {
+                setTranslating(false);
+            }
         }
     };
 
+    const resolveEffectiveLanguage = (): string => {
+        const detected = detectCodeLanguage(code);
+        if (detected && detected !== language) {
+            skipNextLangEffect.current = true;
+            setLanguage(detected);
+            addLog(`Detected ${detected === 'python' ? 'Python' : 'JavaScript'} code — switched language automatically.`, 'info');
+            return detected;
+        }
+        return language;
+    };
+
     const handleReview = async () => {
+        const activeLang = resolveEffectiveLanguage();
         setLoading(true);
-        addLog(`Analyzing ${language} code...`, 'info');
+        addLog(`Analyzing ${activeLang} code...`, 'info');
         try {
-            const res = await axios.post(`${API_BASE}/review`, { code, language });
+            const res = await axios.post(`${API_BASE}/review`, { code, language: activeLang });
             setResults(res.data);
             const totalIssues =
                 (res.data.critical_issues?.length || 0) +
@@ -102,16 +171,48 @@ const Dashboard = () => {
         }
     };
 
-    const handleRun = async () => {
+    const executeWithStdin = async (stdinValue: string, langOverride?: string) => {
+        const activeLang = langOverride || language;
+        setRunning(true);
         addLog("> Starting execution process...", 'info');
         try {
-            const res = await axios.post(`${API_BASE}/execute`, { code, language, stdin });
+            const res = await axios.post(`${API_BASE}/execute`, { code, language: activeLang, stdin: stdinValue });
             if (res.data.output) addLog(res.data.output, 'default');
             if (res.data.error) addLog(res.data.error, 'error');
             addLog(`Exited with status: ${res.data.status}`, res.data.status === 'success' ? 'success' : 'error');
+
+            if (res.data.status === 'error' && !stdinValue.trim() && String(res.data.error || '').includes('EOFError')) {
+                setInputModalPrompt('Execution hit EOFError waiting for input(). Enter or upload your input values below and run again.');
+                setShowInputModal(true);
+            }
         } catch (err: any) {
             addLog(`Execution failed: ${err.message}`, 'error');
+        } finally {
+            setRunning(false);
         }
+    };
+
+    const handleRun = async () => {
+        const activeLang = resolveEffectiveLanguage();
+        if (!stdin.trim() && STDIN_PATTERN.test(code)) {
+            setInputModalPrompt('This program reads from standard input. Enter values below (one per line) or upload a text file.');
+            setShowInputModal(true);
+            return;
+        }
+        await executeWithStdin(stdin, activeLang);
+    };
+
+    const handleUploadInputFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+        const file = e.target.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+            const content = typeof reader.result === 'string' ? reader.result : '';
+            setStdin(content);
+            addLog(`Loaded program input from "${file.name}".`, 'info');
+        };
+        reader.readAsText(file);
+        e.target.value = '';
     };
 
     return (
@@ -127,22 +228,27 @@ const Dashboard = () => {
                             onChange={(e) => setLanguage(e.target.value)}
                             className="bg-slate-100 border-none text-sm font-semibold rounded-lg px-3 py-1.5 focus:ring-2 focus:ring-indigo-500 outline-none"
                         >
-                            <option value="python">Python</option>
-                            <option value="javascript">JavaScript</option>
-                            <option value="java">Java</option>
-                            <option value="cpp">C++</option>
-                            <option value="csharp">C#</option>
-                            <option value="go">Go</option>
-                            <option value="rust">Rust</option>
-                            <option value="php">PHP</option>
-                            <option value="ruby">Ruby</option>
+                            {[
+                                { value: 'python', label: 'Python' },
+                                { value: 'javascript', label: 'JavaScript' },
+                            ].map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                    {opt.label}{runtimes && runtimes[opt.value] === false ? ' (AI only — compiler missing)' : ''}
+                                </option>
+                            ))}
                         </select>
+                        {runtimes && runtimes[language] === false && (
+                            <span className="text-[11px] font-semibold text-amber-600 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md whitespace-nowrap">
+                                Run unavailable locally
+                            </span>
+                        )}
                         {translating && <RefreshCw className="w-4 h-4 animate-spin text-indigo-500" />}
                     </div>
                 </div>
                 <div className="flex items-center space-x-3 shrink-0">
-                    <Button variant="secondary" onClick={handleRun} className="flex items-center gap-2 whitespace-nowrap">
-                        <Play className="w-4 h-4" /> Run
+                    <Button variant="secondary" onClick={handleRun} disabled={running} className="flex items-center gap-2 whitespace-nowrap">
+                        {running ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4" />}
+                        {running ? "Running..." : "Run"}
                     </Button>
                     <Button onClick={handleReview} disabled={loading || translating} className="flex items-center gap-2 whitespace-nowrap shadow-lg shadow-indigo-500/20">
                         {loading ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
@@ -151,7 +257,10 @@ const Dashboard = () => {
                     <Button
                         variant="secondary"
                         className="bg-emerald-50 text-emerald-600 border-emerald-100 hover:bg-emerald-100 whitespace-nowrap"
-                        onClick={() => window.location.href = `/comparison?code=${encodeURIComponent(code)}&lang=${language}`}
+                        onClick={() => {
+                            const activeLang = resolveEffectiveLanguage();
+                            navigate(`/comparison?code=${encodeURIComponent(code)}&lang=${encodeURIComponent(activeLang)}`);
+                        }}
                     >
                         Optimize with AI
                     </Button>
@@ -184,9 +293,34 @@ const Dashboard = () => {
                             rows={1}
                             value={stdin}
                             onChange={(e) => setStdin(e.target.value)}
-                            placeholder="Optional input for input() / Scanner / cin (separate multiple inputs with new lines)"
+                            placeholder="Enter input values (one per line) or upload a .txt file..."
                             className="flex-1 bg-slate-800 border border-slate-700 rounded-md px-3 py-1.5 text-xs font-mono text-slate-200 placeholder-slate-500 focus:border-indigo-500 outline-none resize-y min-h-[30px] max-h-[80px]"
                         />
+                        <input
+                            ref={fileInputRef}
+                            type="file"
+                            accept=".txt,.csv,.in,.dat,text/*"
+                            onChange={handleUploadInputFile}
+                            className="hidden"
+                        />
+                        <button
+                            type="button"
+                            onClick={() => fileInputRef.current?.click()}
+                            className="px-2.5 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-semibold text-slate-300 flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                            title="Upload input values from a text file"
+                        >
+                            <Upload className="w-3.5 h-3.5 text-indigo-400" /> Upload
+                        </button>
+                        {stdin && (
+                            <button
+                                type="button"
+                                onClick={() => setStdin('')}
+                                className="p-1.5 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-400 hover:text-rose-400 transition-colors"
+                                title="Clear input"
+                            >
+                                <X className="w-3.5 h-3.5" />
+                            </button>
+                        )}
                     </div>
                     <div className="h-[230px] shrink-0 flex">
                         <Terminal logs={logs} />
@@ -282,6 +416,77 @@ const Dashboard = () => {
                     )}
                 </div>
             </main>
+
+            {/* Interactive Input Modal */}
+            <AnimatePresence>
+                {showInputModal && (
+                    <motion.div
+                        initial={{ opacity: 0 }}
+                        animate={{ opacity: 1 }}
+                        exit={{ opacity: 0 }}
+                        className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-center justify-center p-4"
+                    >
+                        <motion.div
+                            initial={{ scale: 0.96, opacity: 0 }}
+                            animate={{ scale: 1, opacity: 1 }}
+                            exit={{ scale: 0.96, opacity: 0 }}
+                            className="w-full max-w-lg bg-white rounded-2xl border border-slate-200 shadow-2xl p-6"
+                        >
+                            <div className="flex items-center justify-between mb-3">
+                                <h3 className="text-base font-bold text-slate-900">Enter Program Input (stdin)</h3>
+                                <button
+                                    type="button"
+                                    onClick={() => setShowInputModal(false)}
+                                    className="text-slate-400 hover:text-slate-600 p-1 rounded-lg"
+                                >
+                                    <X className="w-4 h-4" />
+                                </button>
+                            </div>
+                            <p className="text-xs text-slate-500 mb-4">{inputModalPrompt}</p>
+
+                            <textarea
+                                autoFocus
+                                rows={5}
+                                value={stdin}
+                                onChange={(e) => setStdin(e.target.value)}
+                                placeholder={"Example:\n17\n(put each input value on a new line)"}
+                                className="w-full bg-slate-50 border border-slate-200 rounded-xl p-3 text-sm font-mono text-slate-800 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 outline-none mb-4"
+                            />
+
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                                <button
+                                    type="button"
+                                    onClick={() => fileInputRef.current?.click()}
+                                    className="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-semibold text-slate-700 flex items-center gap-1.5 transition-colors"
+                                >
+                                    <Upload className="w-4 h-4 text-indigo-600" /> Upload Input File
+                                </button>
+
+                                <div className="flex items-center gap-2">
+                                    <Button
+                                        variant="secondary"
+                                        onClick={async () => {
+                                            setShowInputModal(false);
+                                            await executeWithStdin('');
+                                        }}
+                                    >
+                                        Run Empty
+                                    </Button>
+                                    <Button
+                                        onClick={async () => {
+                                            setShowInputModal(false);
+                                            await executeWithStdin(stdin);
+                                        }}
+                                        className="flex items-center gap-2"
+                                    >
+                                        <Play className="w-4 h-4" /> Run with Input
+                                    </Button>
+                                </div>
+                            </div>
+                        </motion.div>
+                    </motion.div>
+                )}
+            </AnimatePresence>
         </div>
     );
 };
